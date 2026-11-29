@@ -1,432 +1,187 @@
 # NullDPI
 
-ابزار خط فرمان لینوکس که با یک **پروکسی محلی بدون root** تلاش می‌کند فیلترینگ
-DPI را دور بزند و در صورت نیاز، حالت پیشرفتهٔ **packet-level** را با موتور بستهٔ
-همراه فعال می‌کند.
+NullDPI is a command-line tool that attempts to bypass deep packet inspection (DPI) using your direct internet connection. Its default mode runs local HTTP and SOCKS5 proxies without root privileges. An optional Linux packet mode uses an accompanying NFQUEUE engine and requires root.
 
-هدف اصلی: عبور از فیلترینگ با همان اتصال مستقیم خودتان، بدون رله و بدون VPN.
-فاز اول روی لینوکس و CLI تمرکز دارد.
+Results depend on the network, destination, and filtering method. NullDPI cannot make a destination reachable if its IP address is blocked at the TCP connection level.
 
----
+## How it works
 
-## ۱) معماری
+In proxy mode, applications connect to a local HTTP CONNECT or SOCKS5 proxy. NullDPI resolves the destination using DNS over HTTPS (DoH), connects directly, and applies a selected strategy to the first client payload, normally the TLS ClientHello. Both listeners use the same strategy engine:
 
-```
-                        حالت پیش‌فرض (بدون root)
-┌──────────┐  HTTP CONNECT یا  ┌──────────────────────────────┐
-│ browser/ │  SOCKS5 CONNECT   │      NullDPI (پروکسی محلی)   │
-│   app    │ ───────────────►  │  ┌────────────────────────┐  │
-└──────────┘                   │  │ DoH resolver           │  │
-                               │  ├────────────────────────┤  │
-                               │  │ desync engine:         │  │
-                               │  │  tlsrec / split /      │  │
-                               │  │  disorder / oob /      │  │
-                               │  │  chunk / tlsminor      │  │
-                               │  └────────────────────────┘  │
-                               └───────────────┬──────────────┘
-                                               │ TCP مستقیم
-                                               ▼
-                                         اینترنت / سرور
+- HTTP proxy: `127.0.0.1:8844`
+- SOCKS5 proxy: `127.0.0.1:8845`
 
-                        حالت پیشرفته (نیازمند root)
-┌──────────┐    nftables     ┌──────────────┐   NFQUEUE 200   ┌─────────────┐
-│  کل سیستم│ ──────────────► │ packet engine│ ◄────────────── │  recipes    │
-└──────────┘   (kernel)      │  + Lua       │                 │             │
-                               └──────────────┘                 └─────────────┘
-```
+The resolver caches answers and filters common poisoned, private, and loopback addresses, except for `localhost`. If all DoH endpoints fail, it falls back to the system resolver and applies the same filtering. Explicit host mappings can override DNS for selected destinations.
 
-### چرا دو حالت؟
+Packet mode is separate from the proxy. It uses nftables and NFQUEUE to pass selected packets to the engine in `upstream/`. This mode changes network rules for the machine and requires root.
 
-- حالت packet بسته‌ها را از کرنل با **NFQUEUE** می‌گیرد و برای دستکاری بسته
-  (fake، تغییر TTL، بازنویسی checksum و …) به **root** نیاز دارد. موتور آن در
-  پوشهٔ `upstream/` قرار دارد و جدا از پروکسی است.
-- برای اولویت اول (بدون root) یک پروکسی محلی نوشته شده که تکنیک‌های مؤثر لایهٔ
-  TCP را در فضای کاربر پیاده می‌کند:
-  - **tlsrec**: شکستن ClientHello به دو رکورد TLS (سازگار با استاندارد TLS؛
-    ولی در بعضی شبکه‌ها فقط دست‌دادن را رد می‌کند و بعد از ~۶۴KB متوقف می‌شود)
-  - **split / sni-split**: شکستن در آفست دلخواه یا داخل SNI، با چند نقطهٔ برش
-  - **disorder**: فرستادن قطعهٔ اول با `TTL=1` تا فقط DPI ببیند و سرور دیرتر
-    (با retransmit) آن را دریافت کند
-  - **oob**: فرستادن یک بایت urgent با `MSG_OOB` در مرز برش
-  - **chunk**: شکستن به قطعات هم‌اندازه
-  - **tlsminor**: تغییر نسخهٔ minor رکورد TLS
-  - **dcsmix**: تغییر حالت حروف Host در HTTP ساده
-  - **fake** (فقط با root/CAP_NET_RAW): ارسال یک ClientHello جعلی با seq
-    تصادفی و TTL کم پیش از دادهٔ واقعی؛ DPI آن را می‌بیند و سرور دور می‌ریزد
-- دو لیسنر هم‌زمان بالا می‌آیند و هر دو از همان موتور desync استفاده می‌کنند:
-  **HTTP proxy** (پیش‌فرض `127.0.0.1:8844`) و **SOCKS5** (پیش‌فرض `127.0.0.1:8845`).
-  SOCKS5 فقط `CONNECT` را پشتیبانی می‌کند، فقط روی loopback، و به‌صورت اختیاری
-  با نام کاربری/رمز (`--socks-auth user:pass`).
-- DNS نیز در این محیط مسموم بود؛ پروکسی نام دامنه‌ها را خودش با
-  **DNS-over-HTTPS** (پیش‌فرض `1.1.1.1`) حل می‌کند، نتیجه را کش می‌کند و
-  پاسخ‌های جعلی (bogon، loopback، آدرس صفحهٔ بلاک و مانند آن) را رد می‌کند.
-- استراتژی موفق برای هر دامنه یاد گرفته می‌شود (`learn`) و دفعهٔ بعد خودکار
-  برای همان دامنه اعمال می‌شود؛ حتی اگر استراتژی کلی `none` باشد.
+## Build
 
----
-
-## ۲) ساخت
-
-پیش‌نیاز: Go 1.22 یا جدیدتر.
+Go 1.22 or later is required:
 
 ```bash
 go build -o nulldpi .
 ```
 
-سورس موتور حالت packet در پوشهٔ `upstream/` قرار دارد (کلون شده) و برای حالت
-پروکسی لازم نیست.
+The source in `upstream/` is only needed for packet mode. See [Packet mode](#packet-mode) for its build dependencies.
 
----
-
-## ۳) دستورات
+## Quick start
 
 ```bash
-./nulldpi start                 # پروکسی محلی: HTTP روی 8844، SOCKS5 روی 8845
-./nulldpi status                # وضعیت + راهنمای تنظیم کلاینت
-./nulldpi test                  # تست یوتیوب/فیسبوک/واتساپ/تلگرام
-./nulldpi test --domains all    # تست همهٔ تارگت‌ها (شامل اینستاگرام و X)
-./nulldpi auto                  # یادگیری per-host و تنظیم استراتژی کلی روی none
-./nulldpi learn                 # یادگیری استراتژی جدا برای هر سایت
-./nulldpi learn --reset         # پاک کردن حافظهٔ per-host
-./nulldpi restart               # ری‌استارت با تنظیمات ذخیره‌شده
+./nulldpi start --strategy 'oob:+sni'
+curl --proxy http://127.0.0.1:8844 https://example.com/
+./nulldpi status
 ./nulldpi stop
-./nulldpi strategies            # فهرست استراتژی‌ها
-
-# حالت پیشرفتهٔ packet (root):
-./nulldpi start --mode packet --dry-run   # فقط نمایش دستورهای nft/engine
-sudo ./nulldpi start --mode packet
-sudo ./nulldpi stop
 ```
 
-گزینه‌های مشترک:
+The default strategy is `none`. Strategies can affect sites differently; test your actual destination and data transfers on your own network. A per-host strategy saved by `learn` takes precedence over the global strategy when the proxy handles that host.
 
-| گزینه | توضیح |
-|---|---|
-| `--port N` | پورت پروکسی HTTP (پیش‌فرض 8844) |
-| `--socks-port N` | پورت پروکسی SOCKS5 (پیش‌فرض 8845) |
-| `--socks-auth U:P` | فعال کردن نام کاربری/رمز SOCKS5 |
-| `--http-mod M` | تغییر HTTP ساده؛ فعلاً `dcsmix` |
-| `--fake-ttl N` | TTL بستهٔ جعلی (پیش‌فرض ۴، فقط root) |
-| `--fake-md5` | افزودن امضای TCP MD5 به بستهٔ جعلی (فقط root) |
-| `--fake-sni NAME` | نام SNI داخل بستهٔ جعلی (فقط root) |
-| `--strategy S` | نام استراتژی، مثلاً `oob:+sni` یا `split:10` (پیش‌فرض `none`) |
-| `--mode proxy\|packet` | حالت اجرا |
-| `--doh URLS` | اندپوینت‌های DoH با کاما |
-| `--timeout SEC` | مهلت هر درخواست |
-| `--domains LIST` | `default`، `all` یا لیست نام‌ها |
-
-تنظیمات در `~/.config/nulldpi/config.json` و PID/لاگ در
-`~/.local/state/nulldpi/` ذخیره می‌شوند.
-
----
-
-## ۴) استراتژی‌ها
-
-موقعیت برش می‌تواند عدد مطلق باشد یا لنگر: `sni`، `sni_mid`، `sni_end`،
-`host`، `mid`، `end`، `null`، و با آفست مثل `3+sni` یا `-1+sni_end`.
-چند موقعیت با کاما می‌آید (`split:1,3,7`) و مراحل با `/` زنجیر می‌شوند.
-
-| استراتژی | کاری که می‌کند |
-|---|---|
-| `tlsrec:<pos>[:delay]` | ClientHello را به دو رکورد TLS تقسیم می‌کند و در `pos` (پیش‌فرض وسط SNI) می‌شکند |
-| `sni-split[:delay]` | شکستن داخل نام SNI به دو سگمنت TCP |
-| `split:<pos>[:delay]` | شکستن در آفست/لنگر دلخواه (چند نقطه با کاما) |
-| `disorder:<pos>[:delay]` | قطعهٔ اول با `TTL=1` می‌رود و بعد از retransmit می‌رسد؛ DPI ترتیب را از دست می‌دهد |
-| `oob:<pos>[:delay]` | یک بایت urgent با `MSG_OOB` در مرز برش |
-| `chunk:<size>[:delay]` | شکستن به قطعات هم‌اندازه |
-| `tlsminor:<ver>` | بازنویسی نسخهٔ minor رکورد TLS |
-| `first-byte` | شکستن بعد از بایت اول |
-| `fake[:delay]` | ارسال ClientHello جعلی پیش از دادهٔ واقعی؛ **فقط root یا CAP_NET_RAW** |
-| `none` | فقط DoH فعال است، بدون دستکاری |
-
-پیش‌فرض `none` است؛ بهترین راه، اجرای `learn` است تا برای هر دامنه استراتژی
-مناسب پیدا و ذخیره شود. مثال‌های زنجیره‌ای:
+To configure a shell or an application to use the proxy:
 
 ```bash
-./nulldpi learn
-./nulldpi start
+export http_proxy=http://127.0.0.1:8844
+export https_proxy=http://127.0.0.1:8844
+# Or configure a SOCKS5 client:
+export ALL_PROXY=socks5://127.0.0.1:8845
+```
+
+Configure browsers separately if needed. SOCKS5 supports TCP `CONNECT` only; it does not support UDP ASSOCIATE or QUIC. SOCKS5 authentication is optional:
+
+```bash
+./nulldpi start --socks-auth 'user:password'
+curl --socks5-hostname user:password@127.0.0.1:8845 https://example.com/
+```
+
+## Commands
+
+```bash
+./nulldpi start                   # Start the HTTP and SOCKS5 proxies
+./nulldpi status                  # Show status and client configuration
+./nulldpi stop                    # Stop the running instance
+./nulldpi restart                 # Restart with saved configuration
+./nulldpi strategies              # List strategies
+./nulldpi test                    # Test the default targets
+./nulldpi test --domains all      # Test all built-in targets
+./nulldpi learn                   # Find and save a strategy for each target
+./nulldpi learn --reset           # Clear learned strategies
+./nulldpi auto                    # Learn per-host strategies and set global strategy to none
+./nulldpi start --mode packet --dry-run  # Show packet-mode commands
+```
+
+`test`, `auto`, and `learn` accept `--domains` with `default`, `all`, or a list of domains. They ignore saved per-host strategies while evaluating candidates. `learn` stores the first strategy that retrieves a response body for each target in `~/.local/state/nulldpi/learned.json`. It does not establish that large uploads will work.
+
+Configuration is saved in `~/.config/nulldpi/config.json`; the PID and log are stored under `~/.local/state/nulldpi/`. The XDG configuration and state directory variables are supported.
+
+## Proxy options
+
+The following options apply to `start` and are saved for subsequent restarts:
+
+| Option | Purpose |
+| --- | --- |
+| `--port N` | HTTP proxy port; default `8844` |
+| `--socks-port N` | SOCKS5 proxy port; default `8845` |
+| `--socks-auth user:password` | Require SOCKS5 username and password |
+| `--strategy S` | Global strategy; default `none` |
+| `--hosts MAP` | Explicit destination IPs, described below |
+| `--doh URLS` | Comma-separated DoH endpoints |
+| `--timeout SEC` | Resolver timeout in seconds |
+| `--http-mod dcsmix` | Alternate the case of the Host header for plain HTTP |
+| `--fake-ttl N` | TTL for a fake packet; default `4` |
+| `--fake-md5` | Add a TCP MD5 signature to fake packets |
+| `--fake-sni NAME` | SNI used in the fake ClientHello |
+| `--mode proxy\|packet` | Select proxy or packet mode |
+
+The default DoH endpoints are `https://1.1.1.1/dns-query` and `https://1.0.0.1/dns-query`.
+
+### Explicit destination IPs
+
+If DNS returns addresses that are unreachable from your network, set a host mapping:
+
+```bash
+./nulldpi start --strategy 'oob:+sni' \
+  --hosts 'api.tensorgrid.space=104.21.31.104,172.67.176.54'
+curl --proxy http://127.0.0.1:8844 https://api.tensorgrid.space/health/
+```
+
+The client still uses the original hostname for CONNECT and TLS certificate validation. Separate multiple host mappings with semicolons, for example `one.example=192.0.2.1;two.example=2001:db8::1`. IPs within a mapping are tried in order when establishing TCP. A failure after TCP connects, such as a TLS timeout, does not cause an automatic retry with the next IP. A mapped hostname does not fall back to DNS. Addresses and reachability can change, so verify the IPs for your destination periodically.
+
+The mapping is saved with the proxy configuration. Clear it with `--hosts ''` when starting or restarting. The built-in `test`, `auto`, and `learn` probes use their own resolver and do not apply these mappings.
+
+## Strategies
+
+A position can be an absolute offset or an anchor: `sni`, `sni_mid`, `sni_end`, `host`, `mid`, `end`, or `null`. Offsets such as `3+sni` and `-1+sni_end` are supported. Separate multiple positions with commas and chain steps with `/`.
+
+| Strategy | Behavior |
+| --- | --- |
+| `none` | Forward without a desync transformation |
+| `sni-split[:delay]` | Split in the middle of the SNI |
+| `split:<pos>[:delay]` | Split at one or more offsets |
+| `tlsrec:<pos>[:delay]` | Split the ClientHello into two TLS records |
+| `disorder:<pos>[:delay]` | Send an initial piece with TTL 1 and rely on retransmission |
+| `oob:<pos>[:delay]` | Send a TCP urgent byte at the split |
+| `chunk:<size>[:delay]` | Split into fixed-size chunks |
+| `tlsminor:<ver>` | Change the TLS record minor version |
+| `first-byte` | Split after the first byte |
+| `fake[:delay]` | Send a fake ClientHello before the real one |
+
+Delays are in milliseconds; the default between chunks is 10 ms. Examples:
+
+```bash
 ./nulldpi start --strategy 'oob:+sni'
 ./nulldpi start --strategy 'oob:+sni/chunk:5'
 ./nulldpi start --strategy 'split:1,3'
 ```
 
-تأخیر پیش‌فرض بین قطعات ۱۰ میلی‌ثانیه است تا کرنل آن‌ها را دوباره ادغام نکند.
-اگر یک صفحه بعد از چند ده کیلوبایت متوقف شد، `tlsrec` را کنار بگذارید و
-`oob:+sni` را امتحان کنید.
+Most proxy strategies require no special privileges. `fake` requires root or `CAP_NET_RAW`, supports IPv4 destinations only, and can be tuned with the fake-packet options above. The program rejects `fake` at startup when privileges are insufficient. `auto` and `learn` only include fake candidates when privileges are available; learned strategies requiring raw socket access are ignored without those privileges.
 
-### سطوح دسترسی
+On some networks `tlsrec` may allow the handshake but stall later in a transfer. Try another strategy and test the entire operation, including uploads and downloads of the sizes you need.
 
-NullDPI هنگام اجرا سطح دسترسی را تشخیص می‌دهد و امکانات را بر همان اساس
-فعال می‌کند:
+## Packet mode
 
-| دسترسی | امکانات |
-|---|---|
-| root یا `CAP_NET_RAW` | همهٔ استراتژی‌ها، از جمله `fake` با `--fake-ttl`/`--fake-md5`/`--fake-sni`، و حالت `--mode packet` |
-| بدون root | فقط استراتژی‌های userspace: `tlsrec`، `split`، `disorder`، `oob`، `chunk`، `tlsminor`، `first-byte`، `dcsmix` |
-
-- اگر استراتژی `fake` بدون دسترسی کافی انتخاب شود، برنامه **قبل از شروع**
-  با خطای روشن متوقف می‌شود.
-- `auto` و `learn` کاندیدهای `fake` را فقط وقتی اضافه می‌کنند که دسترسی
-  کافی وجود داشته باشد؛ پس روی اجرای معمولی هیچ تستی الکی شکست نمی‌خورد.
-- استراتژی یادگرفته‌شده‌ای که به root نیاز دارد، در اجرای بدون root نادیده
-  گرفته می‌شود.
-- `status` خط `privileges:` را نشان می‌دهد تا بدانید کدام امکانات فعال است.
-
-`learn` هر دامنه را جدا تست می‌کند و اولین استراتژی‌ای که **بدنهٔ واقعی صفحه**
-را بیاورد در `~/.local/state/nulldpi/learned.json` ذخیره می‌کند؛ پروکسی هنگام
-CONNECT اول حافظهٔ همان دامنه را می‌بیند و بعد استراتژی کلی. `auto` هم دقیقاً
-همین کار را انجام می‌دهد و در پایان استراتژی کلی را روی `none` می‌گذارد، چون
-ترفندها فقط برای سایت‌های فیلترشده لازم‌اند و اعمالشان روی بقیهٔ دامنه‌ها
-می‌تواند ترافیک را کند یا متوقف کند. `auto`/`learn`/`test` برای ارزیابی هر
-کاندید، حافظهٔ per-host را نادیده می‌گیرند تا نتیجه واقعی باشد.
-
----
-
-## ۵) نتیجهٔ تست واقعی در همین محیط
-
-محیط تست: لینوکس، کاربر بدون root، DNS سیستم برای دامنه‌های فیلترشده آدرس جعلی
-`10.10.34.36` برمی‌گرداند. همهٔ تست‌ها **اتصال مستقیم TCP** از داخل پروکسی
-بودند و از هیچ پروکسی خارجی استفاده نشد.
-
-| سایت | مستقیم (DNS سیستم) | از طریق پروکسی | استراتژی یادگرفته‌شده |
-|---|---|---|---|
-| YouTube | fail | 200 (کل صفحه) | `oob:+sni` |
-| Facebook | fail | 200 (کل صفحه) | `oob:+sni` |
-| WhatsApp Web | fail | 200 (کل صفحه) | `oob:+sni` |
-| Telegram Web | fail | fail | — (IP در سطح TCP بسته است) |
-
-نکته‌ها:
-
-- شکست «مستقیم» عمدتاً به‌خاطر **DNS مسموم** است؛ پس از DoH، سایت‌های فیلترشده
-  با **RST بعد از ClientHello** (SNI-DPI) هم روبه‌رو می‌شوند.
-- قبلاً `tlsrec` کد ۲۰۰ می‌داد ولی DPI بعد از حدود ۶۴KB اتصال را بی‌صدا خفه
-  می‌کرد؛ مرورگر تا ابد در حالت «transferring data» می‌ماند. حالا `test` بدنهٔ
-  صفحه را واقعاً می‌خواند (۳۲KB) و این حالت را به‌عنوان `stalled` گزارش می‌کند.
-- `oob:+sni` یک بایت urgent بین دو سگمنت می‌فرستد: استریم TLS دست‌نخورده
-  می‌ماند، ولی DPI نمی‌تواند ClientHello را بازسازی کند. در این شبکه کل صفحه
-  با همین استراتژی دانلود می‌شود.
-- روی دامنه‌های غیرمسدود (مثل Cloudflare) استراتژی `none` اعمال می‌شود؛ `oob`
-  روی آن‌ها می‌تواند باعث stall شود، به همین دلیل استراتژی کلی `none` است و
-  ترفند فقط per-host می‌رود.
-- تلگرام در این شبکه در سطح **IP** بسته است (اتصال TCP به
-  `149.154.167.99` برقرار نمی‌شود). هیچ تکنیک DPI بدون رله/پروکسی خارجی این
-  را حل نمی‌کند.
-- نتیجه به شبکهٔ شما بستگی دارد؛ حتماً `auto` و `test` را روی شبکهٔ خودتان
-  اجرا کنید.
-
----
-
-## ۶) تنظیم کلاینت
+Packet mode requires Linux, root, nftables, kernel NFQUEUE support, and a built packet engine. Build the engine with:
 
 ```bash
-export https_proxy=http://127.0.0.1:8844
-export http_proxy=http://127.0.0.1:8844
-
-# یا برای برنامه‌هایی که SOCKS5 می‌خواهند:
-export ALL_PROXY=socks5://127.0.0.1:8845
+make -C upstream/nfq2
 ```
 
-برای مرورگر یا اپلیکیشن، پروکسی HTTP را دستی روی `127.0.0.1:8844` یا پروکسی
-SOCKS5 را روی `127.0.0.1:8845` تنظیم کنید. هر دو یک موتور و یک استراتژی دارند.
+Build dependencies include:
 
-نمونه با curl (به‌عنوان root می‌توانید decoy هم فعال کنید):
+- Debian/Ubuntu: `build-essential`, `zlib1g-dev`, `libnetfilter-queue-dev`, `libmnl-dev`, `libluajit-5.1-dev`
+- Fedora: `gcc`, `make`, `zlib-devel`, `libnetfilter-queue-devel`, `libmnl-devel`, `luajit-devel`
 
-```bash
-sudo ./nulldpi start --strategy 'fake/tlsrec:-1+sni_end' --fake-ttl 4
-```
-
-```bash
-curl --socks5-hostname 127.0.0.1:8845 https://www.youtube.com/
-```
-
-SOCKS5 فعلاً فقط `CONNECT` (TCP) است: فقط روی loopback، به‌صورت اختیاری با
-نام کاربری/رمز (RFC 1929) و بدون `UDP ASSOCIATE` (پس UDP/QUIC از آن رد نمی‌شود).
-
-با احراز هویت:
-
-```bash
-./nulldpi start --socks-auth me:secret
-curl --socks5-hostname me:secret@127.0.0.1:8845 https://www.youtube.com/
-```
-
-اگر مرورگر از QUIC استفاده کند، ترافیک UDP از پروکسی رد نمی‌شود؛ در صورت مشکل
-QUIC را در مرورگر غیرفعال کنید.
-
----
-
-## ۷) حالت packet (اختیاری، root)
-
-پیش‌نیازها:
-
-- ساخت موتور بسته:
-  ```bash
-  cd upstream
-  make -C nfq2            # خروجی یک فایل اجرایی در nfq2/
-  ```
-  بسته‌های لازم:
-  - Debian/Ubuntu: `build-essential zlib1g-dev libnetfilter-queue-dev libmnl-dev libluajit-5.1-dev`
-  - Fedora: `gcc make zlib-devel libnetfilter-queue-devel libmnl-devel luajit-devel`
-- `nftables` و کرنل با NFQUEUE.
-- root.
-
-NullDPI موتور را به‌طور خودکار داخل `upstream/nfq2/` پیدا می‌کند. اگر جای دیگری
-است:
+NullDPI looks for the engine in `upstream/nfq2/` and Lua scripts in `upstream/lua/`. Override these paths with `NULLDPI_ENGINE` and `NULLDPI_LUA_INIT` if necessary:
 
 ```bash
 export NULLDPI_ENGINE=/path/to/engine
-```
-
-اسکریپت‌های Lua نیز خودکار از `upstream/lua/` انتخاب می‌شوند. برای تعیین دستی:
-
-```bash
 export NULLDPI_LUA_INIT=/path/to/core.lua,/path/to/rules.lua
-```
-
-سپس:
-
-```bash
-sudo ./nulldpi start --mode packet
-```
-
-این دستور یک جدول nftables به نام `inet nulldpi` می‌سازد و بسته‌های اول
-TCP 80/443 و UDP 443 را به صف ۲۰۰ می‌فرستد و موتور را با دستور نمونهٔ خودش
-(`fake` + `multisplit`) اجرا می‌کند. `stop` هم پروسه و هم قواعد nft را پاک
-می‌کند.
-
-برای دیدن دقیق دستورها بدون اجرا:
-
-```bash
 ./nulldpi start --mode packet --dry-run
+sudo ./nulldpi start --mode packet
+sudo ./nulldpi stop
 ```
 
-برای پیدا کردن استراتژی در حالت packet، از ابزار جست‌وجوی همراه موتور در پوشهٔ
-`upstream/` استفاده کنید (نیازمند root).
+The packet-mode start command creates an `inet nulldpi` nftables table and sends initial TCP 80/443 and UDP 443 packets to NFQUEUE 200. The included example uses `fake` and `multisplit`. Stop removes the engine process and the rules created by NullDPI. Review the dry-run output before using it on a machine carrying other traffic. Packet mode was not tested in the original documented environment.
 
-حالت packet در این محیط تست نشد (root و کتابخانه‌های NFQUEUE موجود نبودند).
+## Observations and limits
 
----
+The upstream README reported tests on a Linux network where system DNS returned a private sinkhole address for filtered domains. YouTube, Facebook, and WhatsApp Web returned pages through the proxy with `oob:+sni`; Telegram Web remained unreachable at the TCP/IP level. These observations are specific to that network and do not guarantee success elsewhere. The upstream test reads response data to help detect stalled downloads, but it is not a complete upload test.
 
-## ۸) محدودیت‌ها
+- Proxy mode handles TCP connections; it does not provide UDP/QUIC support.
+- A blocked destination IP cannot be reached through this local proxy without a reachable alternative address or external route.
+- `disorder` relies on retransmission and can add delay or fail on some paths.
+- `seqovl` and UDP fake packets are not implemented in the proxy engine; packet mode provides related capabilities.
+- Windows builds do not support the `oob` or raw fake-packet strategies; packet mode is Linux-only.
+- A systemd service, PAC configuration, and GUI are not included.
 
-- بلاک در سطح IP (مثل تلگرام در این تست) با پروکسی محلی حل نمی‌شود.
-- پروکسی TCP را پوشش می‌دهد (HTTP CONNECT و SOCKS5 CONNECT)؛ UDP/QUIC و
-  پروتکل‌های اختصاصی (مثلاً MTProto) پوشش داده نمی‌شوند.
-- `fake` به سوکت خام نیاز دارد (root یا `CAP_NET_RAW`) و فعلاً فقط برای
-  مقصدهای IPv4 کار می‌کند؛ بستهٔ جعلی عمداً فلگ ACK ندارد تا سرور آن را
-  بی‌صدا دور بریزد و اتصال واقعی آسیب نبیند.
-- `seqovl` و `udp-fake` هنوز در موتور پروکسی نیستند؛ معادل آن‌ها در حالت
-  `--mode packet` در دسترس است.
-- `disorder` یک RTO کوتاه به اتصال اضافه می‌کند (retransmit) و روی سرورهایی که
-  بازچینی را تحمل نمی‌کنند ممکن است شکست بخورد؛ `oob:+sni` گزینهٔ سریع‌تر و
-  بی‌خطرتری است.
-- `tlsrec` در بعضی شبکه‌ها فقط handshake را رد می‌کند و بعد از اولین burst
-  اتصال را متوقف می‌کند؛ اگر صفحه نیمه‌کاره می‌ماند، آن را به `oob:+sni` تغییر
-  دهید.
-- اگر اندپوینت DoH مسدود باشد، باید با `--doh` اندپوینت دیگری داد.
-- فیلتر پاسخ جعلی، آدرس‌های خصوصی/loopback را هم رد می‌کند؛ بنابراین نام‌های
-  داخلی شبکه (مثل `nas.local`) از طریق پروکسی حل نمی‌شوند. برای `localhost`
-  استثنا وجود دارد؛ برای بقیه از IP مستقیم استفاده کنید.
-- ابزارهای بستهٔ کاربردی (systemd service، PAC، GUI) در فاز اول نیستند.
-- روی ویندوز کد کامپایل می‌شود و پروکسی کار می‌کند، ولی `oob` (دادهٔ urgent)
-  و `fake` (سوکت خام) در دسترس نیستند و حالت packet فقط Linux است.
+## Project layout
 
----
+| Path | Purpose |
+| --- | --- |
+| `main.go`, `config.go`, `daemon.go` | CLI, configuration, and process management |
+| `proxy.go`, `socks.go` | HTTP and SOCKS5 proxy listeners |
+| `desync.go`, `rawfake.go`, `platform_*.go` | Strategy parsing and platform-specific packet operations |
+| `doh.go` | DNS-over-HTTPS resolver and host overrides |
+| `learn.go`, `probe.go` | Per-host strategy learning and connectivity probes |
+| `packet.go`, `upstream/` | Packet mode and its engine |
+| `.github/workflows/build.yml` | Automated checks and builds |
 
-## ۱۲) بیلد خودکار و ریلیز
-
-گردش‌کار `.github/workflows/build.yml` روی هر push و PR تست‌ها (`gofmt`،
-`go vet`، `go test`) را اجرا می‌کند و برای چهار هدف باینری می‌سازد:
-
-- `nulldpi-linux-amd64`
-- `nulldpi-linux-arm64`
-- `nulldpi-windows-amd64.exe`
-- `nulldpi-darwin-arm64`
-
-با push کردن یک تگ نسخه، همان باینری‌ها به‌صورت خودکار به ریلیز GitHub پیوست
-می‌شوند:
-
-```bash
-git tag v0.3.0
-git push origin v0.3.0
-```
-
-هیچ فایل کامپایل‌شده‌ای در مخزن نگه‌داری نمی‌شود؛ `.gitignore` باینری‌ها،
-پوشهٔ `dist/`، `.freebuff/` و کتابخانه‌های پیش‌ساخته را کنار می‌گذارد.
-
----
-
-## ۹) ساختار پروژه
-
-```
-main.go        CLI و راهنما
-config.go      تنظیمات و مسیرهای XDG
-daemon.go      start/stop/status/restart/serve
-proxy.go       پروکسی محلی HTTP/CONNECT
-socks.go       لیسنر SOCKS5 (CONNECT + auth) با همان موتور desync
-desync.go      پارس ClientHello چندرکوردی و موتور استراتژی‌ها
-doh.go         DNS-over-HTTPS + کش + رد پاسخ‌های جعلی
-learn.go       حافظهٔ استراتژی per-host و دستور learn
-probe.go       test و auto
-packet.go      حالت packet-level + nftables
-rawfake.go     ساخت بستهٔ جعلی (decoy، TTL، md5، SNI)
-platform_unix.go   سوکت خام، TTL و OOB برای لینوکس/بی‌اس‌دی/مک
-platform_windows.go نسخهٔ ویندوز (بدون OOB و بستهٔ خام)
-rawfake_test.go تست ساخت بسته/decoy و دروازهٔ دسترسی
-probe_test.go  تست تشخیص stall در test/learn
-desync_test.go تست موتور استراتژی و فیلتر DNS
-.github/workflows/build.yml بیلد خودکار لینوکس/ویندوز/مک + ریلیز
-upstream/      سورس موتور بسته (برای حالت packet)
-```
-
----
-
-## ۱۰) گام بعدی پیشنهادی (فاز دوم)
-
-1. پشتیبانی از upstream SOCKS5/HTTP برای عبور از بلاک‌های IP.
-2. پوشش UDP/QUIC (SOCKS5 `UDP ASSOCIATE`) یا هدایت خودکار مرورگر به TCP.
-3. سرویس systemd کاربری و PAC برای تنظیم خودکار کلاینت‌ها.
-4. تست خودکار حالت packet با ابزار جست‌وجوی موتور و نگاشت نتایج به استراتژی‌های CLI.
-5. تشخیص «قطع وسط اتصال» و ارتقای خودکار استراتژی همان دامنه.
-6. پوشش IPv6 برای بستهٔ جعلی و افزودن `seqovl` به موتور پروکسی.
-
----
-
-## ۱۱) تکنیک‌ها و دلیل انتخاب‌ها
-
-همهٔ روش‌های این پروژه از تکنیک‌های عمومی و شناخته‌شدهٔ دور زدن DPI در فضای
-کاربر استفاده می‌کنند:
-
-| تکنیک | چرا مؤثر است |
-|---|---|
-| برش ClientHello در SNI | فیلترهای ساده فقط بستهٔ حاوی نام کامل را می‌بینند |
-| بازچینی رکورد TLS (`tlsrec`) | فیلترهایی که TCP را بازسازی می‌کنند ولی یک رکورد را می‌خوانند گمراه می‌شوند |
-| بازچینی با `TTL=1` (`disorder`) | DPI ترتیب را می‌بیند، سرور بعد از retransmit آن را درست می‌چیند |
-| بایت urgent (`oob`) | شمارنده/پارس فیلتر با دادهٔ خارج از باند به هم می‌ریزد |
-| برش چندگانه و `chunk` | چند مرز اضافی برای بازسازی و تطبیق الگو |
-| `tlsminor` | برخی فیلترها به نسخهٔ رکورد حساس‌اند |
-| `dcsmix` | فیلترهایی که Host را حرف‌به‌حرف تطبیق می‌دهند |
-| DoH + رد پاسخ جعلی | DNS مسموم و صفحهٔ بلاک حذف می‌شود |
-| حافظهٔ per-host | هر سایت با همان تکنیکی که واقعاً برایش جواب داده باز می‌شود |
-
-### چه چیزی عمداً پیاده نشد
-
-- **seqovl و fake روی UDP**: به NFQUEUE/بستهٔ خام با کنترل کامل جریان نیاز
-  دارند؛ معادلشان با `--mode packet` در دسترس است. (`fake` مبتنی بر سوکت خام
-  پیاده شد.)
-- **`UDP ASSOCIATE`/udp-fake**: موتور desync فعلی TCP است؛ QUIC هنوز پوشش
-  داده نمی‌شود (در محدودیت‌ها آمده).
-- **درایور/سرویس کرنلی**: مخصوص سیستم‌عامل دیگر است و بدون root ممکن نیست؛
-  معادل‌های TCP آن (`split`، `disorder`، برش بر اساس SNI) پیاده شد.
-- **برش `random` واقعی**: نتیجه‌اش غیرقابل‌تکرار است و در جست‌وجوی خودکار جای
-  ثابتی ندارد؛ می‌توان با `split:<عدد>` همان اثر را گرفت.
-
-## نگاشت دامنه به IP برای شبکه ایران
-
-اگر DNS آدرس‌های Cloudflare غیرقابل دسترس برگرداند، می‌توان IPهای قابل دسترس را برای یک دامنه مشخص کرد:
-
-```sh
-./nulldpi start --strategy 'oob:+sni' --hosts 'api.tensorgrid.space=104.21.31.104,172.67.176.54'
-curl --proxy http://127.0.0.1:8844 https://api.tensorgrid.space/health/
-```
-
-نام دامنه در CONNECT و TLS حفظ می‌شود. آدرس‌ها به ترتیب برای اتصال TCP امتحان می‌شوند؛ خرابی پس از برقراری TCP مانند timeout در TLS باعث انتخاب IP بعدی نمی‌شود. این تنظیم ذخیره می‌شود؛ برای حذف آن از `--hosts ''` استفاده کنید. چند دامنه را با `;` جدا کنید. دسترسی و مالکیت IPها ممکن است تغییر کند؛ آنها را دوره‌ای بررسی کنید.
+The GitHub Actions workflow runs formatting checks, `go vet`, and `go test`, and builds binaries for Linux amd64/arm64, Windows amd64, and macOS arm64. Version tags trigger release artifacts.
