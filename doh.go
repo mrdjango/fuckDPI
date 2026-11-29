@@ -18,6 +18,7 @@ import (
 // cannot redirect blocked domains to a censorship address. It falls back to
 // the system resolver only if every DoH endpoint fails.
 type Resolver struct {
+	hosts     map[string][]string
 	endpoints []string
 	client    *http.Client
 	timeout   time.Duration
@@ -59,6 +60,9 @@ func NewResolver(endpoints []string, timeout time.Duration) *Resolver {
 
 // LookupHost returns IPv4 addresses first, then IPv6 addresses.
 func (r *Resolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	if ips, ok := r.hosts[strings.ToLower(strings.TrimSuffix(host, "."))]; ok {
+		return append([]string(nil), ips...), nil
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		return []string{host}, nil
 	}
@@ -321,4 +325,30 @@ func sortIPv4First(ips []string) {
 		}
 	}
 	copy(ips, append(v4, v6...))
+}
+
+// parseHosts parses explicit host-to-IP overrides. No DNS fallback is used for a mapped host.
+func parseHosts(value string) (map[string][]string, error) {
+	result := make(map[string][]string)
+	if strings.TrimSpace(value) == "" {
+		return result, nil
+	}
+	for _, entry := range strings.Split(value, ";") {
+		host, raw, ok := strings.Cut(entry, "=")
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if !ok || host == "" || net.ParseIP(host) != nil || strings.ContainsAny(host, " /:") {
+			return nil, fmt.Errorf("invalid host mapping %q", entry)
+		}
+		if _, exists := result[host]; exists {
+			return nil, fmt.Errorf("duplicate host mapping %q", host)
+		}
+		for _, part := range strings.Split(raw, ",") {
+			ip := net.ParseIP(strings.TrimSpace(part))
+			if ip == nil {
+				return nil, fmt.Errorf("invalid IP address %q", part)
+			}
+			result[host] = append(result[host], ip.String())
+		}
+	}
+	return result, nil
 }

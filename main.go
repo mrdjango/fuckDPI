@@ -34,6 +34,7 @@ Common options:
   --fake-sni NAME  SNI used inside fake packets (root only)
   --strategy S     Strategy name (see "strategies"; default none)
   --mode M         proxy (default, no root) | packet (advanced, root)
+  --hosts MAP      Host overrides: host=ip,ip;other=ip
   --doh URLS       Comma-separated DoH endpoints
   --timeout SEC    Per-request timeout (default 10)
   --dry-run        packet mode: print the nft/engine commands only

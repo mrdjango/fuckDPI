@@ -20,6 +20,7 @@ const (
 // Config is persisted in ~/.config/nulldpi/config.json.
 type Config struct {
 	Mode       string   `json:"mode"`
+	Hosts      string   `json:"hosts,omitempty"`
 	Strategy   string   `json:"strategy"`
 	Port       int      `json:"port"`
 	SocksPort  int      `json:"socks_port"`

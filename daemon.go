@@ -28,6 +28,7 @@ func cmdStart(args []string) error {
 	fakeSNI := fs.String("fake-sni", cfg.FakeSNI, "SNI used in the fake packet (root only)")
 	strategy := fs.String("strategy", cfg.Strategy, "desync strategy")
 	mode := fs.String("mode", cfg.Mode, "proxy (no root) or packet (root)")
+	hosts := fs.String("hosts", cfg.Hosts, "host=ip,ip mappings separated by semicolons")
 	doh := fs.String("doh", strings.Join(cfg.DoH, ","), "comma-separated DoH endpoints")
 	timeout := fs.Int("timeout", cfg.TimeoutSec, "per-request timeout in seconds")
 	dryRun := fs.Bool("dry-run", false, "packet mode: print commands only")
@@ -41,6 +42,10 @@ func cmdStart(args []string) error {
 	cfg.Mode = *mode
 	cfg.TimeoutSec = *timeout
 	cfg.DoH = splitList(*doh)
+	if _, err := parseHosts(*hosts); err != nil {
+		return err
+	}
+	cfg.Hosts = *hosts
 
 	user, pass, err := splitSocksAuth(*socksAuth)
 	if err != nil {
@@ -109,6 +114,7 @@ func cmdRestart(args []string) error {
 		"--fake-sni", cfg.FakeSNI,
 		"--strategy", cfg.Strategy,
 		"--mode", cfg.Mode,
+		"--hosts", cfg.Hosts,
 		"--doh", strings.Join(cfg.DoH, ","),
 		"--timeout", strconv.Itoa(cfg.TimeoutSec),
 	}
@@ -209,6 +215,7 @@ func cmdServe(args []string) error {
 	fakeMD5 := fs.Bool("fake-md5", cfg.FakeMD5, "TCP MD5 signature on the fake packet")
 	fakeSNI := fs.String("fake-sni", cfg.FakeSNI, "SNI used in the fake packet")
 	strategy := fs.String("strategy", cfg.Strategy, "desync strategy")
+	hosts := fs.String("hosts", cfg.Hosts, "host=ip,ip mappings separated by semicolons")
 	doh := fs.String("doh", strings.Join(cfg.DoH, ","), "DoH endpoints")
 	timeout := fs.Int("timeout", cfg.TimeoutSec, "timeout seconds")
 	if err := fs.Parse(args); err != nil {
@@ -224,6 +231,11 @@ func cmdServe(args []string) error {
 	}
 	fake := fakeOptions{TTL: *fakeTTL, MD5: *fakeMD5, SNI: strings.TrimSpace(*fakeSNI)}
 	resolver := NewResolver(splitList(*doh), time.Duration(*timeout)*time.Second)
+	hostMap, err := parseHosts(*hosts)
+	resolver.hosts = hostMap
+	if err != nil {
+		return err
+	}
 
 	user, pass, err := splitSocksAuth(*socksAuth)
 	if err != nil {
@@ -295,6 +307,7 @@ func startDaemon(cfg Config) error {
 		"--fake-md5="+strconv.FormatBool(cfg.FakeMD5),
 		"--fake-sni", cfg.FakeSNI,
 		"--strategy", cfg.Strategy,
+		"--hosts", cfg.Hosts,
 		"--doh", strings.Join(cfg.DoH, ","),
 		"--timeout", strconv.Itoa(cfg.TimeoutSec),
 	)
