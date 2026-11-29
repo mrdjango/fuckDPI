@@ -78,6 +78,7 @@ The following options apply to `start` and are saved for subsequent restarts:
 
 | Option | Purpose |
 | --- | --- |
+| `--bind ADDRESS` | Proxy listen address; default `127.0.0.1` |
 | `--port N` | HTTP proxy port; default `8844` |
 | `--socks-port N` | SOCKS5 proxy port; default `8845` |
 | `--socks-auth user:password` | Require SOCKS5 username and password |
@@ -146,8 +147,8 @@ make -C upstream/nfq2
 
 Build dependencies include:
 
-- Debian/Ubuntu: `build-essential`, `zlib1g-dev`, `libnetfilter-queue-dev`, `libmnl-dev`, `libluajit-5.1-dev`
-- Fedora: `gcc`, `make`, `zlib-devel`, `libnetfilter-queue-devel`, `libmnl-devel`, `luajit-devel`
+- Debian/Ubuntu: `build-essential`, `libcap-dev`, `zlib1g-dev`, `libnetfilter-queue-dev`, `libmnl-dev`, `libluajit-5.1-dev`
+- Fedora: `gcc`, `make`, `libcap-devel`, `zlib-devel`, `libnetfilter-queue-devel`, `libmnl-devel`, `luajit-devel`
 
 NullDPI looks for the engine in `upstream/nfq2/` and Lua scripts in `upstream/lua/`. Override these paths with `NULLDPI_ENGINE` and `NULLDPI_LUA_INIT` if necessary:
 
@@ -185,3 +186,42 @@ The upstream README reported tests on a Linux network where system DNS returned 
 | `.github/workflows/build.yml` | Automated checks and builds |
 
 The GitHub Actions workflow runs formatting checks, `go vet`, and `go test`, and builds binaries for Linux amd64/arm64, Windows amd64, and macOS arm64. Version tags trigger release artifacts.
+
+## Docker
+
+Build and start the local proxies with Docker Compose:
+
+```bash
+docker compose up -d --build
+docker compose ps
+curl --proxy http://127.0.0.1:8844 https://example.com/
+docker compose logs -f
+docker compose down
+```
+
+The image includes the proxy and packet engine. Compose publishes HTTP and SOCKS5 on host loopback only, drops capabilities, runs as UID 10001, and keeps configuration and learned data in the `nulldpi-data` volume. `docker compose down` retains the volume; `docker compose down -v` removes it. The health check verifies that both local proxy ports accept TCP connections; it does not test an external destination.
+
+Set `NULLDPI_STRATEGY`, `NULLDPI_HOSTS`, `NULLDPI_HTTP_PORT`, `NULLDPI_SOCKS_PORT`, and `NULLDPI_PUBLISH_IP` in the shell or Compose environment to customize the default service. The port variables change host ports, not the ports inside the container. Publishing on a non-loopback address exposes an HTTP proxy without authentication; restrict access to trusted clients. To customize all proxy CLI options, override `command` in a Compose override file. For example:
+
+```yaml
+services:
+  nulldpi:
+    command: ["serve", "--bind", "0.0.0.0", "--strategy", "oob:+sni", "--hosts", "api.tensorgrid.space=104.21.31.104", "--timeout", "15"]
+```
+
+Keep the internal ports at 8844 and 8845 unless you also update `ports` and the health check. SOCKS credentials supplied on the command line can be visible to container administrators; HTTP CONNECT has no authentication. Run CLI commands in the running container with `docker compose exec nulldpi nulldpi strategies`, `test`, or `learn`. Restart the container after learning to apply new strategies. Compose's default command explicitly sets its strategy and host mappings, so change its environment or command to change those settings.
+
+The `fake` strategy requires raw socket access. Add `NET_RAW` to `cap_add` in an override when using it; depending on the runtime, you may also need `user: "0:0"` for the process to retain that capability. The default service deliberately drops all capabilities.
+
+Packet mode is a separate, explicit operation. On a Linux host, host networking shares the host network namespace and packet mode installs nftables rules affecting host traffic. Use only after reviewing the dry run, existing rules, and the impact on other services. For example, using an isolated test machine:
+
+```bash
+docker run --rm --user 0 --network host --cap-add NET_ADMIN --cap-add NET_RAW nulldpi:local start --mode packet --dry-run
+docker run --rm --name nulldpi-packet --user 0 --network host --cap-add NET_ADMIN --cap-add NET_RAW nulldpi:local packet --strategy multisplit
+# From another terminal:
+docker stop nulldpi-packet
+```
+
+Packet mode requires NFQUEUE and appropriate kernel modules on the Linux host. Its network namespace determines which traffic it can see; an ordinary bridge container does not intercept host traffic. The entrypoint stops the engine and removes its nftables table on normal termination. An unclean termination such as SIGKILL or a host crash can leave rules behind; inspect `nft list table inet nulldpi` and remove the table manually if needed. The existing packet-mode implementation also attempts a conntrack sysctl change, which may affect the host when host networking is used. Packet recipes are limited to the presets implemented by the application; custom engines and Lua scripts can be mounted and selected with `NULLDPI_ENGINE` and `NULLDPI_LUA_INIT`.
+
+To roll back, stop the container with `docker compose down` and return to the previous image or configuration. Verify that its published ports are closed. For packet mode, also verify that the `inet nulldpi` table has been removed.

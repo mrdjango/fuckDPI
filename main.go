@@ -25,6 +25,7 @@ Commands:
   strategies List built-in strategies
 
 Common options:
+  --bind ADDRESS   Proxy listen address (default 127.0.0.1)
   --port N         Local HTTP proxy port (default 8844)
   --socks-port N   Local SOCKS5 proxy port (default 8845)
   --socks-auth U:P Require username/password on the SOCKS5 listener

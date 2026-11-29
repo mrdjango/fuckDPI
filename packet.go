@@ -22,8 +22,7 @@ const (
 // nftRules intercept the first packets of TCP 80/443 and UDP 443 and send them
 // to NFQUEUE.
 func nftRules() string {
-	return fmt.Sprintf(`delete table inet %[1]s
-create table inet %[1]s
+	return fmt.Sprintf(`create table inet %[1]s
 add chain inet %[1]s post {type filter hook postrouting priority 101;}
 add rule inet %[1]s post meta mark and 0x40000000 == 0 tcp dport {80,443} ct original packets 1-12 queue num %[2]d bypass
 add rule inet %[1]s post meta mark and 0x40000000 == 0 udp dport {443} ct original packets 1-12 queue num %[2]d bypass

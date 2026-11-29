@@ -1,0 +1,23 @@
+services:
+  nulldpi:
+    build: .
+    image: nulldpi:local
+    restart: unless-stopped
+    command: ["serve", "--bind", "0.0.0.0", "--strategy", "${NULLDPI_STRATEGY:-none}", "--hosts", "${NULLDPI_HOSTS:-}"]
+    ports:
+      - "${NULLDPI_PUBLISH_IP:-127.0.0.1}:${NULLDPI_HTTP_PORT:-8844}:8844"
+      - "${NULLDPI_PUBLISH_IP:-127.0.0.1}:${NULLDPI_SOCKS_PORT:-8845}:8845"
+    volumes:
+      - nulldpi-data:/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8844 && nc -z 127.0.0.1 8845"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  nulldpi-data:

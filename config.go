@@ -20,6 +20,7 @@ const (
 // Config is persisted in ~/.config/nulldpi/config.json.
 type Config struct {
 	Mode       string   `json:"mode"`
+	Bind       string   `json:"bind,omitempty"`
 	Hosts      string   `json:"hosts,omitempty"`
 	Strategy   string   `json:"strategy"`
 	Port       int      `json:"port"`
@@ -40,6 +41,7 @@ var httpModNames = map[string]bool{"dcsmix": true}
 func defaultConfig() Config {
 	return Config{
 		Mode:       modeProxy,
+		Bind:       "127.0.0.1",
 		Strategy:   "none",
 		Port:       8844,
 		SocksPort:  8845,
@@ -51,6 +53,9 @@ func defaultConfig() Config {
 
 func (c *Config) normalize() {
 	d := defaultConfig()
+	if c.Bind == "" {
+		c.Bind = d.Bind
+	}
 	if c.Mode == "" {
 		c.Mode = d.Mode
 	}

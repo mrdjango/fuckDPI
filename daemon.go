@@ -19,6 +19,7 @@ import (
 func cmdStart(args []string) error {
 	cfg := loadConfig()
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	bind := fs.String("bind", cfg.Bind, "proxy listen address")
 	port := fs.Int("port", cfg.Port, "local HTTP proxy port")
 	socksPort := fs.Int("socks-port", cfg.SocksPort, "local SOCKS5 proxy port")
 	socksAuth := fs.String("socks-auth", cfg.socksAuthFlag(), "SOCKS5 credentials as user:pass (empty = no auth)")
@@ -36,6 +37,7 @@ func cmdStart(args []string) error {
 		return err
 	}
 
+	cfg.Bind = *bind
 	cfg.Port = *port
 	cfg.SocksPort = *socksPort
 	cfg.Strategy = *strategy
@@ -105,6 +107,7 @@ func cmdRestart(args []string) error {
 	}
 	// Rebuild arguments from saved config; allow overrides.
 	newArgs := []string{
+		"--bind", cfg.Bind,
 		"--port", strconv.Itoa(cfg.Port),
 		"--socks-port", strconv.Itoa(cfg.SocksPort),
 		"--socks-auth", cfg.socksAuthFlag(),
@@ -207,6 +210,7 @@ func cmdStatus(args []string) error {
 func cmdServe(args []string) error {
 	cfg := loadConfig()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	bind := fs.String("bind", cfg.Bind, "proxy listen address")
 	port := fs.Int("port", cfg.Port, "listen port")
 	socksPort := fs.Int("socks-port", cfg.SocksPort, "SOCKS5 listen port")
 	socksAuth := fs.String("socks-auth", cfg.socksAuthFlag(), "SOCKS5 credentials as user:pass")
@@ -242,7 +246,7 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	p, err := NewProxy(fmt.Sprintf("127.0.0.1:%d", *port), st, resolver)
+	p, err := NewProxy(net.JoinHostPort(*bind, strconv.Itoa(*port)), st, resolver)
 	if err != nil {
 		return err
 	}
@@ -251,7 +255,7 @@ func cmdServe(args []string) error {
 		p.httpMods[strings.ToLower(m)] = true
 	}
 	p.fakeOpts = fake
-	socks, err := NewSocksServer(fmt.Sprintf("127.0.0.1:%d", *socksPort), st, resolver)
+	socks, err := NewSocksServer(net.JoinHostPort(*bind, strconv.Itoa(*socksPort)), st, resolver)
 	if err != nil {
 		p.Close()
 		return err
@@ -299,6 +303,7 @@ func startDaemon(cfg Config) error {
 	defer logFile.Close()
 
 	cmd := exec.Command(exe, "serve",
+		"--bind", cfg.Bind,
 		"--port", strconv.Itoa(cfg.Port),
 		"--socks-port", strconv.Itoa(cfg.SocksPort),
 		"--socks-auth", cfg.socksAuthFlag(),
