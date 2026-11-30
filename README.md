@@ -225,3 +225,10 @@ docker stop nulldpi-packet
 Packet mode requires NFQUEUE and appropriate kernel modules on the Linux host. Its network namespace determines which traffic it can see; an ordinary bridge container does not intercept host traffic. The entrypoint stops the engine and removes its nftables table on normal termination. An unclean termination such as SIGKILL or a host crash can leave rules behind; inspect `nft list table inet nulldpi` and remove the table manually if needed. The existing packet-mode implementation also attempts a conntrack sysctl change, which may affect the host when host networking is used. Packet recipes are limited to the presets implemented by the application; custom engines and Lua scripts can be mounted and selected with `NULLDPI_ENGINE` and `NULLDPI_LUA_INIT`.
 
 To roll back, stop the container with `docker compose down` and return to the previous image or configuration. Verify that its published ports are closed. For packet mode, also verify that the `inet nulldpi` table has been removed.
+
+## License and attribution
+
+This fork is distributed under the [MIT License](LICENSE). It is based on
+[NullDPI](https://github.com/FossilizedProgrammer/nulldpi) by FossilizedProgrammer.
+The bundled packet engine in `upstream/` has its own MIT copyright notice and
+license, retained in [upstream/docs/LICENSE.txt](upstream/docs/LICENSE.txt).
